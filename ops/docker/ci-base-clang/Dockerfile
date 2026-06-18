@@ -16,9 +16,26 @@ USER root
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update \
- && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends \
+# retry wraps a command in a bounded retry loop so transient network failures
+# (e.g. apt CDN drops) during package installs don't flake CI builds.
+COPY --chmod=0755 <<'SH' /usr/local/bin/retry
+#!/bin/sh
+set -eu
+n=0
+until "$@"; do
+  n=$((n + 1))
+  if [ "$n" -ge 5 ]; then
+    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
+    exit 1
+  fi
+  echo "retry: '$*' failed (attempt ${n}/5), retrying in $((n * 3))s" >&2
+  sleep $((n * 3))
+done
+SH
+
+RUN retry apt-get update \
+ && retry apt-get upgrade -y \
+ && retry apt-get install -y --no-install-recommends \
       clang \
       llvm-dev \
       libclang-dev \
@@ -34,7 +51,7 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}"; exit 1 ;; \
     esac; \
     ASSET="sccache-v${SCCACHE_VERSION}-${ARCH_TAG}"; \
-    curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${ASSET}.tar.gz" -o /tmp/sccache.tgz; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${ASSET}.tar.gz" -o /tmp/sccache.tgz; \
     echo "${EXPECTED_SHA256}  /tmp/sccache.tgz" | sha256sum -c -; \
     tar -xzf /tmp/sccache.tgz -C /tmp; \
     install "/tmp/${ASSET}/sccache" /usr/local/bin/sccache; \

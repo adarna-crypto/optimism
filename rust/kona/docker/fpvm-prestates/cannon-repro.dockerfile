@@ -11,7 +11,25 @@
 
 FROM golang:1.24.13-alpine3.22 AS cannon-build
 
-RUN apk add --no-cache bash just
+# retry wraps a command in a bounded retry loop so transient network failures
+# (e.g. apk CDN drops) during package installs don't flake CI builds. Retrying
+# the same apk add does not affect the reproducible cannon/prestate output.
+COPY --chmod=0755 <<'SH' /usr/local/bin/retry
+#!/bin/sh
+set -eu
+n=0
+until "$@"; do
+  n=$((n + 1))
+  if [ "$n" -ge 5 ]; then
+    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
+    exit 1
+  fi
+  echo "retry: '$*' failed (attempt ${n}/5), retrying in $((n * 3))s" >&2
+  sleep $((n * 3))
+done
+SH
+
+RUN retry apk add --no-cache bash just
 
 COPY go.mod go.sum /app/
 COPY cannon/ /app/cannon/

@@ -12,13 +12,33 @@ ARG TARGET_BASE_IMAGE=chainguard/static:latest
 # The ubuntu target base image is used for the op-challenger build with kona.
 ARG UBUNTU_TARGET_BASE_IMAGE=ubuntu:24.04
 
+# retry wraps a command in a bounded retry loop so transient network failures
+# (e.g. apk/apt CDN drops) during package installs don't flake CI builds.
+# Defined once here and copied into each base stage that installs packages.
+FROM scratch AS retry-tool
+COPY --chmod=0755 <<'SH' /retry
+#!/bin/sh
+set -eu
+n=0
+until "$@"; do
+  n=$((n + 1))
+  if [ "$n" -ge 5 ]; then
+    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
+    exit 1
+  fi
+  echo "retry: '$*' failed (attempt ${n}/5), retrying in $((n * 3))s" >&2
+  sleep $((n * 3))
+done
+SH
+
 # builder_foundry does not need to be built on $BUILDPLATFORM, as foundry produces static binaries.
 FROM alpine:3.21 AS builder_foundry
 
 # Build args are only-available in top-level by default, so we'll need to declare it inside the stage too
 ARG TARGETARCH
 
-RUN apk add --no-cache curl bash git jq
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apk add --no-cache curl bash git jq
 
 COPY ./op-deployer/pkg/deployer/forge/version.json /tmp/op-deployer-versions.json
 
@@ -33,7 +53,7 @@ RUN <<-EOF
     DOWNLOAD_PATH="/tmp/forge.tar.gz"
 
     # Download the artifact archive
-    curl -fL -o ${DOWNLOAD_PATH} "${FOUNDRY_URL}"
+    curl -fL --retry 5 --retry-all-errors --retry-delay 2 -o ${DOWNLOAD_PATH} "${FOUNDRY_URL}"
 
     # Ensure the checksum matches our expectations
     ACTUAL_SHA="$(sha256sum "${DOWNLOAD_PATH}" | awk '{print $1}')"
@@ -55,7 +75,8 @@ FROM --platform=$BUILDPLATFORM golang:1.24.13-alpine3.22 AS builder
 # silently mutate them. Fails the build if the lockfile is out of date.
 ENV GOFLAGS=-mod=readonly
 
-RUN apk add --no-cache curl tar gzip make gcc musl-dev linux-headers git jq yq-go bash just
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apk add --no-cache curl tar gzip make gcc musl-dev linux-headers git jq yq-go bash just
 
 ARG TARGETARCH
 
@@ -174,7 +195,8 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 FROM --platform=$BUILDPLATFORM golang:1.24.13-bookworm AS op-deployer-contracts
 ARG BUILDARCH
 ENV GOFLAGS=-mod=readonly
-RUN apt-get update && apt-get install -y --no-install-recommends curl jq git && rm -rf /var/lib/apt/lists/*
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apt-get update && retry apt-get install -y --no-install-recommends curl jq git && rm -rf /var/lib/apt/lists/*
 COPY ./go.mod /app/go.mod
 COPY ./go.sum /app/go.sum
 WORKDIR /app
@@ -187,7 +209,7 @@ RUN <<-EOF
     FOUNDRY_PLATFORM=linux_${BUILDARCH}
     FOUNDRY_URL="https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_${FOUNDRY_PLATFORM}.tar.gz"
     DOWNLOAD_PATH="/tmp/forge.tar.gz"
-    curl -fL -o "${DOWNLOAD_PATH}" "${FOUNDRY_URL}"
+    curl -fL --retry 5 --retry-all-errors --retry-delay 2 -o "${DOWNLOAD_PATH}" "${FOUNDRY_URL}"
     ACTUAL_SHA="$(sha256sum "${DOWNLOAD_PATH}" | awk '{print $1}')"
     EXPECTED_SHA="$(jq -r --arg arch "${FOUNDRY_PLATFORM}" '.checksums[$arch]' op-deployer/pkg/deployer/forge/version.json)"
     [ "${ACTUAL_SHA}" = "${EXPECTED_SHA}" ] || (echo "Forge checksum mismatch: Expected $EXPECTED_SHA, got $ACTUAL_SHA" && exit 1)
@@ -230,7 +252,8 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 FROM --platform=$BUILDPLATFORM rust:1.94 AS kona-host-builder
 ARG TARGETARCH
 # Install build dependencies and cross-compilation toolchains
-RUN apt-get update && apt-get install -y --no-install-recommends \
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apt-get update && retry apt-get install -y --no-install-recommends \
   build-essential \
   libssl-dev \
   clang \
@@ -273,7 +296,8 @@ CMD ["op-node"]
 
 # Also produce an op-challenger loaded with kona using ubuntu
 FROM $UBUNTU_TARGET_BASE_IMAGE AS op-challenger-target
-RUN apt-get update && apt-get install -y --no-install-recommends musl openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apt-get update && retry apt-get install -y --no-install-recommends musl openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=op-challenger-builder /app/op-challenger/bin/op-challenger /usr/local/bin/
 # Copy in cannon
 COPY --from=cannon-builder /app/cannon/bin/cannon /usr/local/bin/

@@ -1,5 +1,24 @@
 ARG REPO_LOCATION
 
+# retry wraps a command in a bounded retry loop so transient network failures
+# (e.g. apk/apt CDN drops) during package installs don't flake CI builds.
+# Defined once here and copied into each base stage that installs packages.
+FROM scratch AS retry-tool
+COPY --chmod=0755 <<'SH' /retry
+#!/bin/sh
+set -eu
+n=0
+until "$@"; do
+  n=$((n + 1))
+  if [ "$n" -ge 5 ]; then
+    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
+    exit 1
+  fi
+  echo "retry: '$*' failed (attempt ${n}/5), retrying in $((n * 3))s" >&2
+  sleep $((n * 3))
+done
+SH
+
 ################################
 #   Dependency Installation    #
 #            Stage             #
@@ -8,7 +27,8 @@ FROM ubuntu:22.04 AS dep-setup-stage
 SHELL ["/bin/bash", "-c"]
 
 # Install deps
-RUN apt-get update && apt-get install -y --no-install-recommends \
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apt-get update && retry apt-get install -y --no-install-recommends \
   build-essential \
   git \
   curl \
@@ -19,11 +39,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install rust
 ENV RUST_VERSION=1.94
-RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal
+RUN curl https://sh.rustup.rs -sSf --retry 5 --retry-all-errors --retry-delay 2 | bash -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Install cargo-binstall
-RUN curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+RUN curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 2 https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 
 RUN cargo binstall cargo-chef cargo-auditable -y
 
@@ -100,7 +120,8 @@ ARG UID=10001
 ARG GID=10001
 
 # Install ca-certificates, openssl, libstdc++ for TLS + C++ runtime support.
-RUN apk add --no-cache \
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apk add --no-cache \
   ca-certificates \
   openssl \
   libstdc++ \

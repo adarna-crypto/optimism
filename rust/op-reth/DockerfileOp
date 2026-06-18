@@ -1,10 +1,30 @@
+# retry wraps a command in a bounded retry loop so transient network failures
+# (e.g. apk/apt CDN drops) during package installs don't flake CI builds.
+# Defined once here and copied into each base stage that installs packages.
+FROM scratch AS retry-tool
+COPY --chmod=0755 <<'SH' /retry
+#!/bin/sh
+set -eu
+n=0
+until "$@"; do
+  n=$((n + 1))
+  if [ "$n" -ge 5 ]; then
+    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
+    exit 1
+  fi
+  echo "retry: '$*' failed (attempt ${n}/5), retrying in $((n * 3))s" >&2
+  sleep $((n * 3))
+done
+SH
+
 FROM lukemathwalker/cargo-chef:latest-rust-1.94 AS chef
 WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/paradigmxyz/reth
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-RUN apt-get update && apt-get -y upgrade && apt-get install -y libclang-dev pkg-config
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apt-get update && retry apt-get -y upgrade && retry apt-get install -y libclang-dev pkg-config
 RUN cargo install cargo-auditable
 
 # Builds a cargo-chef plan
@@ -37,7 +57,8 @@ RUN cp /app/target/$BUILD_PROFILE/op-reth /app/op-reth
 
 FROM chainguard/wolfi-base:latest AS runtime
 
-RUN apk add --no-cache ca-certificates openssl libstdc++ strace
+COPY --from=retry-tool /retry /usr/local/bin/retry
+RUN retry apk add --no-cache ca-certificates openssl libstdc++ strace
 
 WORKDIR /app
 COPY --from=builder /app/op-reth /usr/local/bin/
