@@ -11,30 +11,9 @@
 
 FROM golang:1.24.13-alpine3.22 AS cannon-build
 
-# retry wraps a command in a bounded retry loop so transient network failures
-# (e.g. apk CDN drops) during package installs don't flake CI builds. Retrying
-# the same apk add does not affect the reproducible cannon/prestate output.
-COPY --chmod=0755 <<'SH' /usr/local/bin/retry
-#!/bin/sh
-set -eu
-# Capped linear backoff over ~5 minutes total. Reliability over speed: a
-# sustained package-registry/CDN outage should not flake the build.
-n=0
-max=14
-until "$@"; do
-  n=$((n + 1))
-  if [ "$n" -ge "$max" ]; then
-    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
-    exit 1
-  fi
-  delay=$((n * 5))
-  [ "$delay" -gt 30 ] && delay=30
-  echo "retry: '$*' failed (attempt ${n}/${max}), retrying in ${delay}s" >&2
-  sleep "$delay"
-done
-SH
-
-RUN retry apk add --no-cache bash just
+# apk has no built-in download retry; loop so a transient CDN drop doesn't flake CI (~5 min budget).
+# Retrying the identical apk add does not affect the reproducible cannon/prestate output.
+RUN n=0; until apk add --no-cache bash just; do n=$((n+1)); [ "$n" -ge 15 ] && exit 1; echo "apk add retry $n/15 in 20s" >&2; sleep 20; done
 
 COPY go.mod go.sum /app/
 COPY cannon/ /app/cannon/

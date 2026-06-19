@@ -1,29 +1,5 @@
 ARG REPO_LOCATION
 
-# retry wraps a command in a bounded retry loop so transient network failures
-# (e.g. apk/apt CDN drops) during package installs don't flake CI builds.
-# Defined once here and copied into each base stage that installs packages.
-FROM scratch AS retry-tool
-COPY --chmod=0755 <<'SH' /retry
-#!/bin/sh
-set -eu
-# Capped linear backoff over ~5 minutes total. Reliability over speed: a
-# sustained package-registry/CDN outage should not flake the build.
-n=0
-max=14
-until "$@"; do
-  n=$((n + 1))
-  if [ "$n" -ge "$max" ]; then
-    echo "retry: '$*' failed after ${n} attempts, giving up" >&2
-    exit 1
-  fi
-  delay=$((n * 5))
-  [ "$delay" -gt 30 ] && delay=30
-  echo "retry: '$*' failed (attempt ${n}/${max}), retrying in ${delay}s" >&2
-  sleep "$delay"
-done
-SH
-
 ################################
 #   Dependency Installation    #
 #            Stage             #
@@ -32,8 +8,7 @@ FROM ubuntu:22.04 AS dep-setup-stage
 SHELL ["/bin/bash", "-c"]
 
 # Install deps
-COPY --from=retry-tool /retry /usr/local/bin/retry
-RUN retry apt-get update && retry apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=8 update && apt-get -o Acquire::Retries=8 install -y --no-install-recommends \
   build-essential \
   git \
   curl \
@@ -125,13 +100,8 @@ ARG UID=10001
 ARG GID=10001
 
 # Install ca-certificates, openssl, libstdc++ for TLS + C++ runtime support.
-COPY --from=retry-tool /retry /usr/local/bin/retry
-RUN retry apk add --no-cache \
-  ca-certificates \
-  openssl \
-  libstdc++ \
-  bash \
-  shadow
+# apk has no built-in download retry; loop so a transient CDN drop doesn't flake CI (~5 min budget).
+RUN n=0; until apk add --no-cache ca-certificates openssl libstdc++ bash shadow; do n=$((n+1)); [ "$n" -ge 15 ] && exit 1; echo "apk add retry $n/15 in 20s" >&2; sleep 20; done
 
 RUN update-ca-certificates
 
