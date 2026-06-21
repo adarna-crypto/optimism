@@ -102,6 +102,7 @@ impl PayloadAttributesBuilder<OpPayloadAttrs> for OpLocalPayloadAttributesBuilde
                 .is_cancun_active_at_timestamp(timestamp)
                 .then(alloy_primitives::B256::random),
             slot_number: None,
+            target_gas_limit: None,
         };
 
         /// Dummy system transaction for dev mode.
@@ -1236,8 +1237,8 @@ where
 
         // The Op txpool maintenance task is only spawned when interop is scheduled/active and an
         // interop filter is configured.
-        if ctx.chain_spec().op_fork_activation(OpHardfork::Lagoon) != ForkCondition::Never &&
-            let Some(ref interop) = interop_client
+        if ctx.chain_spec().op_fork_activation(OpHardfork::Lagoon) != ForkCondition::Never
+            && let Some(ref interop) = interop_client
         {
             // Spawn failsafe polling task (shares interop filter client via clone).
             ctx.task_executor().spawn_critical_task(

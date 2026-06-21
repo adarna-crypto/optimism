@@ -42,6 +42,42 @@ where
         self.inner.eth_api.send_raw_transaction_sync_timeout()
     }
 
+    async fn send_pool_transaction(
+        &self,
+        origin: TransactionOrigin,
+        tx: WithEncoded<<Self::Pool as TransactionPool>::Transaction>,
+    ) -> Result<B256, Self::Error> {
+        let (tx, pool_transaction) = tx.split();
+
+        // broadcast raw transaction to subscribers if there is any.
+        self.eth_api().broadcast_raw_transaction(tx.clone());
+
+        // On optimism, transactions are forwarded directly to the sequencer to be included in
+        // blocks that it builds.
+        if let Some(client) = self.raw_tx_forwarder().as_ref() {
+            tracing::debug!(target: "rpc::eth", hash = %pool_transaction.hash(), "forwarding raw transaction to sequencer");
+            let hash = client.forward_raw_transaction(&tx).await.inspect_err(|err| {
+                    tracing::debug!(target: "rpc::eth", %err, hash=% *pool_transaction.hash(), "failed to forward raw transaction");
+                })?;
+
+            // Retain tx in local tx pool after forwarding, for local RPC usage.
+            let _ = self.inner.eth_api.add_pool_transaction(origin, pool_transaction).await.inspect_err(|err| {
+                tracing::warn!(target: "rpc::eth", %err, %hash, "successfully sent tx to sequencer, but failed to persist in local tx pool");
+            });
+
+            return Ok(hash);
+        }
+
+        // submit the transaction to the pool with the given origin
+        let AddedTransactionOutcome { hash, .. } = self
+            .pool()
+            .add_transaction(origin, pool_transaction)
+            .await
+            .map_err(Self::Error::from_eth_err)?;
+
+        Ok(hash)
+    }
+
     async fn send_transaction(
         &self,
         origin: TransactionOrigin,
@@ -171,9 +207,9 @@ where
 
             if tx_receipt.is_none() {
                 // if flashblocks are supported, attempt to find id from the pending block
-                if let Ok(Some(pending_block)) = this.pending_flashblock().await &&
-                    let Some(Ok(receipt)) = pending_block
-                        .find_and_convert_transaction_receipt(hash, this.converter())
+                if let Ok(Some(pending_block)) = this.pending_flashblock().await
+                    && let Some(Ok(receipt)) =
+                        pending_block.find_and_convert_transaction_receipt(hash, this.converter())
                 {
                     return Ok(Some(receipt));
                 }
@@ -218,8 +254,8 @@ where
         }
 
         // 2. check flashblocks (sequencer preconfirmations)
-        if let Ok(Some(pending_block)) = self.pending_flashblock().await &&
-            let Some(indexed_tx) = pending_block.block().find_indexed(hash)
+        if let Ok(Some(pending_block)) = self.pending_flashblock().await
+            && let Some(indexed_tx) = pending_block.block().find_indexed(hash)
         {
             let meta = indexed_tx.meta();
             return Ok(Some(TransactionSource::Block {
