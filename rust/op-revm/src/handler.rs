@@ -22,6 +22,7 @@ use revm::{
         handler::EvmTrError,
         post_execution::{self, reimburse_caller},
         pre_execution::{calculate_caller_fee, validate_account_nonce_and_code_with_components},
+        validation,
     },
     inspector::{Inspector, InspectorEvmTr, InspectorHandler},
     interpreter::{
@@ -43,6 +44,33 @@ impl<EVM, ERROR, FRAME> OpHandler<EVM, ERROR, FRAME> {
     /// Create a new Optimism handler.
     pub fn new() -> Self {
         Self { mainnet: MainnetHandler::default() }
+    }
+}
+
+impl<EVM, ERROR, FRAME> OpHandler<EVM, ERROR, FRAME>
+where
+    EVM: EvmTr<Context: OpContextTr>,
+{
+    /// Returns the per-transaction gas limit cap applicable to the current transaction.
+    ///
+    /// Deposit transactions (`0x7e`) are pre-verified on L1 and exempt from the EIP-7825 /
+    /// EIP-8037 per-transaction gas limit cap, so they execute with their full declared gas
+    /// limit.
+    #[inline]
+    fn tx_gas_limit_cap(evm: &EVM) -> u64 {
+        let ctx = evm.ctx_ref();
+        if ctx.tx().tx_type() == DEPOSIT_TRANSACTION_TYPE {
+            u64::MAX
+        } else {
+            ctx.cfg().tx_gas_limit_cap()
+        }
+    }
+
+    /// Computes the first-frame `(gas_limit, reservoir)` pair using [`Self::tx_gas_limit_cap`].
+    #[inline]
+    fn initial_gas_and_reservoir(evm: &EVM, init_and_floor_gas: &InitialAndFloorGas) -> (u64, u64) {
+        init_and_floor_gas
+            .initial_gas_and_reservoir(evm.ctx_ref().tx().gas_limit(), Self::tx_gas_limit_cap(evm))
     }
 }
 
@@ -100,6 +128,47 @@ where
         }
 
         self.mainnet.validate_env(evm)
+    }
+
+    #[inline]
+    fn validate_initial_tx_gas(
+        &self,
+        evm: &mut Self::Evm,
+    ) -> Result<InitialAndFloorGas, Self::Error> {
+        let tx_gas_limit_cap = Self::tx_gas_limit_cap(evm);
+        let ctx = evm.ctx_ref();
+        let gas = validation::validate_initial_tx_gas_with_gas_params(
+            ctx.tx(),
+            ctx.cfg().spec().into(),
+            ctx.cfg().gas_params(),
+            ctx.cfg().is_eip7623_disabled(),
+            ctx.cfg().is_amsterdam_eip8037_enabled(),
+            tx_gas_limit_cap,
+        )?;
+
+        Ok(gas)
+    }
+
+    #[inline]
+    fn execution(
+        &mut self,
+        evm: &mut Self::Evm,
+        init_and_floor_gas: &InitialAndFloorGas,
+    ) -> Result<FrameResult, Self::Error> {
+        // Compute the regular gas budget and EIP-8037 reservoir for the first frame.
+        // Deposits are exempt from the per-transaction gas limit cap so they execute with their
+        // full declared gas limit.
+        let (gas_limit, reservoir) = Self::initial_gas_and_reservoir(evm, init_and_floor_gas);
+
+        // Create first frame action
+        let first_frame_input = self.first_frame_input(evm, gas_limit, reservoir)?;
+
+        // Run execution loop
+        let mut frame_result = self.run_exec_loop(evm, first_frame_input)?;
+
+        // Handle last frame result
+        self.last_frame_result(evm, reservoir, &mut frame_result)?;
+        Ok(frame_result)
     }
 
     fn validate_against_state_and_deduct_caller(
@@ -467,6 +536,26 @@ where
     ERROR: EvmTrError<EVM> + From<OpTransactionError> + FromStringError + IsTxError,
 {
     type IT = EthInterpreter;
+
+    #[inline]
+    fn inspect_execution(
+        &mut self,
+        evm: &mut Self::Evm,
+        init_and_floor_gas: &InitialAndFloorGas,
+    ) -> Result<FrameResult, Self::Error> {
+        // Compute the regular gas budget and EIP-8037 reservoir for the first frame.
+        // Deposits are exempt from the per-transaction gas limit cap so they execute with their
+        // full declared gas limit.
+        let (gas_limit, reservoir) = Self::initial_gas_and_reservoir(evm, init_and_floor_gas);
+        let first_frame_input = self.first_frame_input(evm, gas_limit, reservoir)?;
+
+        // Run execution loop
+        let mut frame_result = self.inspect_run_exec_loop(evm, first_frame_input)?;
+
+        // Handle last frame result
+        self.last_frame_result(evm, reservoir, &mut frame_result)?;
+        Ok(frame_result)
+    }
 }
 
 #[cfg(test)]
@@ -482,13 +571,16 @@ mod tests {
     };
     use alloy_primitives::uint;
     use revm::{
+        ExecuteEvm,
+        bytecode::Bytecode,
         context::{BlockEnv, CfgEnv, Context, TxEnv},
         context_interface::{cfg::GasParams, result::InvalidTransaction},
         database::InMemoryDB,
         database_interface::EmptyDB,
         handler::EthFrame,
+        inspector::{InspectEvm, NoOpInspector},
         interpreter::{CallOutcome, CreateOutcome, InstructionResult, InterpreterResult},
-        primitives::{Address, B256, Bytes, bytes},
+        primitives::{Address, B256, Bytes, TxKind, address, bytes, eip7825::TX_GAS_LIMIT_CAP},
         state::AccountInfo,
     };
     use rstest::rstest;
@@ -1462,6 +1554,313 @@ mod tests {
         assert_eq!(
             handler.validate_env(&mut evm),
             Err(EVMError::Transaction(OpTransactionError::MissingEnvelopedTx))
+        );
+    }
+
+    fn execute_op_tx(
+        db: InMemoryDB,
+        cfg: CfgEnv<OpSpecId>,
+        tx: OpTransaction<TxEnv>,
+        use_inspector: bool,
+    ) -> Result<
+        revm::context::result::ExecResultAndState<ExecutionResult<OpHaltReason>>,
+        EVMError<core::convert::Infallible, OpTransactionError>,
+    > {
+        let ctx = Context::op()
+            .with_db(db)
+            .with_block(BlockEnv { gas_limit: 30_000_000, ..Default::default() })
+            .with_chain(L1BlockInfo {
+                l2_block: Some(U256::from(0)),
+                operator_fee_scalar: Some(U256::ZERO),
+                operator_fee_constant: Some(U256::ZERO),
+                ..Default::default()
+            })
+            .with_cfg(cfg);
+        if use_inspector {
+            let mut evm = ctx.build_op_with_inspector(NoOpInspector {});
+            evm.inspect_tx(tx)
+        } else {
+            let mut evm = ctx.build_op();
+            evm.transact(tx)
+        }
+    }
+
+    /// Deposits are exempt from EIP-7825 / EIP-8037 per-tx gas caps during execution
+    /// (both standard and inspector execution paths).
+    #[rstest]
+    #[case::jovian(CfgEnv::new_with_spec(OpSpecId::JOVIAN))]
+    #[case::karst(CfgEnv::new_with_spec(OpSpecId::KARST))]
+    #[case::interop(CfgEnv::new_with_spec(OpSpecId::INTEROP))]
+    #[case::amsterdam_eip8037(amsterdam_cfg())]
+    fn deposit_execution_uses_full_gas_limit(
+        #[case] cfg: CfgEnv<OpSpecId>,
+        #[values(16_000_000, 16_777_216, 16_777_217, 16_850_000, 20_000_000)] gas_limit: u64,
+        #[values(false, true)] use_inspector: bool,
+    ) {
+        let target = Address::repeat_byte(0x44);
+        let mut db = InMemoryDB::default();
+        // GAS PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN.
+        let code = Bytecode::new_raw(bytes!("5a60005260206000f3"));
+        db.insert_account_info(
+            target,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+        let tx = OpTransaction::builder()
+            .base(
+                TxEnv::builder()
+                    .caller(Address::repeat_byte(0x55))
+                    .kind(TxKind::Call(target))
+                    .gas_limit(gas_limit)
+                    .gas_price(0),
+            )
+            .source_hash(B256::from([1u8; 32]))
+            .build_fill();
+
+        let outcome = execute_op_tx(db, cfg, tx, use_inspector).expect("deposit must execute");
+        assert!(outcome.result.is_success());
+        let output = outcome.result.output().expect("deposit must return GAS");
+        // Empty calldata costs 21,000 intrinsic gas; GAS itself costs 2.
+        assert_eq!(U256::from_be_slice(output), U256::from(gas_limit - 21_000 - 2));
+        assert_eq!(outcome.result.tx_gas_used(), 21_017);
+    }
+
+    /// Regression modeled on Base mainnet block 66409457 tx[4]: a deposit with
+    /// `gas_limit = 16_850_000` (> EIP-7825 `16_777_216` cap), 68-byte calldata
+    /// (`intrinsic = 21_620`, EIP-7623 `floor = 22_550`), and a contract branching on
+    /// `GAS >= 16_813_000` must enter with `16_828_380` gas, take the fast branch, and
+    /// settle at the `22_550` floor rather than taking the fallback path.
+    #[rstest]
+    #[case::karst(CfgEnv::new_with_spec(OpSpecId::KARST), 22_550)]
+    #[case::interop(CfgEnv::new_with_spec(OpSpecId::INTEROP), 22_550)]
+    #[case::amsterdam_eip8037(amsterdam_cfg(), 25_352)]
+    fn deposit_above_eip7825_cap_matches_base_block_66409457_tx4(
+        #[case] cfg: CfgEnv<OpSpecId>,
+        #[case] expected_floor_gas: u64,
+        #[values(false, true)] use_inspector: bool,
+    ) {
+        let target = Address::repeat_byte(0x44);
+        let mut db = InMemoryDB::default();
+        // PUSH4 16_813_000 (0x01008bc8), GAS, LT, ISZERO, PUSH1 0x11, JUMPI,
+        // fallback: PUSH1 1, PUSH1 0, SSTORE, STOP,
+        // 0x11: JUMPDEST, STOP.
+        let code = Bytecode::new_raw(bytes!("6301008bc85a10156011576001600055005b00"));
+        db.insert_account_info(
+            target,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+
+        // 68-byte calldata: 29 non-zero + 39 zero bytes ->
+        // intrinsic = 21_000 + 39*4 + 29*16 = 21_620,
+        // EIP-7623 floor = 21_000 + (39 + 29*4)*10 = 22_550.
+        let mut calldata = std::vec![0u8; 68];
+        for b in calldata.iter_mut().take(29) {
+            *b = 0xab;
+        }
+        let calldata = Bytes::from(calldata);
+
+        // With gas_limit = 16_850_000, execution enters with 16_828_380 gas (>= 16_813_000),
+        // skips the SSTORE fallback, and settles at exact EIP-7623 floor 22_550.
+        let deposit_tx = OpTransaction::builder()
+            .base(
+                TxEnv::builder()
+                    .caller(Address::repeat_byte(0x55))
+                    .kind(TxKind::Call(target))
+                    .data(calldata.clone())
+                    .gas_limit(16_850_000)
+                    .gas_price(0),
+            )
+            .source_hash(B256::from([1u8; 32]))
+            .build_fill();
+
+        let outcome = execute_op_tx(db.clone(), cfg.clone(), deposit_tx, use_inspector)
+            .expect("deposit must execute");
+        assert!(outcome.result.is_success());
+        assert_eq!(outcome.result.tx_gas_used(), expected_floor_gas);
+        assert!(
+            outcome
+                .state
+                .get(&target)
+                .and_then(|acc| acc.storage.get(&U256::ZERO))
+                .is_none_or(|slot| slot.present_value.is_zero()),
+            "fast branch must not execute fallback SSTORE",
+        );
+
+        // Sanity check: at gas_limit = TX_GAS_LIMIT_CAP (16_777_216), GAS is 16_755_591
+        // (< 16_813_000), so the contract genuinely takes the expensive SSTORE fallback.
+        let capped_tx = OpTransaction::builder()
+            .base(
+                TxEnv::builder()
+                    .caller(Address::repeat_byte(0x55))
+                    .kind(TxKind::Call(target))
+                    .data(calldata)
+                    .gas_limit(TX_GAS_LIMIT_CAP)
+                    .gas_price(0),
+            )
+            .source_hash(B256::from([1u8; 32]))
+            .build_fill();
+        let fallback_outcome =
+            execute_op_tx(db, cfg, capped_tx, use_inspector).expect("deposit must execute");
+        assert!(fallback_outcome.result.is_success());
+        assert!(fallback_outcome.result.tx_gas_used() > expected_floor_gas);
+        assert_eq!(
+            fallback_outcome.state[&target].storage[&U256::ZERO].present_value,
+            U256::from(1),
+        );
+    }
+
+    /// Calling a precompile from a deposit must report identical gas used regardless of
+    /// whether the deposit gas limit exceeds the EIP-7825 cap.
+    #[rstest]
+    #[case::karst(CfgEnv::new_with_spec(OpSpecId::KARST))]
+    #[case::interop(CfgEnv::new_with_spec(OpSpecId::INTEROP))]
+    #[case::amsterdam_eip8037(amsterdam_cfg())]
+    fn deposit_precompile_gas_used_is_independent_of_limit(
+        #[case] cfg: CfgEnv<OpSpecId>,
+        #[values(false, true)] use_inspector: bool,
+    ) {
+        let identity_precompile = address!("0x0000000000000000000000000000000000000004");
+        let run = |gas_limit| {
+            let tx = OpTransaction::builder()
+                .base(
+                    TxEnv::builder()
+                        .caller(Address::repeat_byte(0x55))
+                        .kind(TxKind::Call(identity_precompile))
+                        .data(bytes!("deadbeef"))
+                        .gas_limit(gas_limit)
+                        .gas_price(0),
+                )
+                .source_hash(B256::from([1u8; 32]))
+                .build_fill();
+            let outcome = execute_op_tx(InMemoryDB::default(), cfg.clone(), tx, use_inspector)
+                .expect("deposit precompile call must execute");
+            assert!(outcome.result.is_success());
+            assert_eq!(outcome.result.output(), Some(&bytes!("deadbeef")));
+            outcome.result.tx_gas_used()
+        };
+        assert_eq!(run(20_000_000), run(16_000_000));
+    }
+
+    /// Non-deposit transactions remain capped at EIP-7825 (`16_777_216`) in both validation
+    /// (Karst / Interop) and regular execution gas (Amsterdam EIP-8037).
+    #[rstest]
+    #[case::karst(OpSpecId::KARST)]
+    #[case::interop(OpSpecId::INTEROP)]
+    fn non_deposit_remains_capped_at_eip7825_limit(
+        #[case] spec: OpSpecId,
+        #[values(false, true)] use_inspector: bool,
+    ) {
+        let target = Address::repeat_byte(0x44);
+        let mut db = InMemoryDB::default();
+        let code = Bytecode::new_raw(bytes!("5a60005260206000f3"));
+        db.insert_account_info(
+            target,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+
+        let make_tx = |gas_limit| {
+            OpTransaction::builder()
+                .base(
+                    TxEnv::builder()
+                        .caller(Address::repeat_byte(0x55))
+                        .kind(TxKind::Call(target))
+                        .gas_limit(gas_limit)
+                        .gas_price(0),
+                )
+                .enveloped_tx(Some(bytes!("FACADE")))
+                .build_fill()
+        };
+
+        // Above cap: rejected by validate_env with TxGasLimitGreaterThanCap.
+        let err = execute_op_tx(
+            db.clone(),
+            CfgEnv::new_with_spec(spec),
+            make_tx(16_850_000),
+            use_inspector,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            EVMError::Transaction(OpTransactionError::Base(
+                InvalidTransaction::TxGasLimitGreaterThanCap {
+                    gas_limit: 16_850_000,
+                    cap: TX_GAS_LIMIT_CAP,
+                },
+            )),
+        );
+
+        // At cap: succeeds with regular execution gas = TX_GAS_LIMIT_CAP - 21_000 - 2.
+        let ok = execute_op_tx(
+            db.clone(),
+            CfgEnv::new_with_spec(spec),
+            make_tx(TX_GAS_LIMIT_CAP),
+            use_inspector,
+        )
+        .expect("non-deposit at cap must execute");
+        assert!(ok.result.is_success());
+        assert_eq!(
+            U256::from_be_slice(ok.result.output().unwrap()),
+            U256::from(TX_GAS_LIMIT_CAP - 21_000 - 2),
+        );
+
+        // Under Amsterdam EIP-8037, non-deposit excess above cap still routes into the
+        // state-gas reservoir, keeping regular GAS capped at TX_GAS_LIMIT_CAP - 21_000 - 2.
+        let amsterdam_ok = execute_op_tx(db, amsterdam_cfg(), make_tx(16_850_000), use_inspector)
+            .expect("non-deposit under EIP-8037 must execute with reservoir split");
+        assert!(amsterdam_ok.result.is_success());
+        assert_eq!(
+            U256::from_be_slice(amsterdam_ok.result.output().unwrap()),
+            U256::from(TX_GAS_LIMIT_CAP - 21_000 - 2),
+        );
+    }
+
+    /// Under EIP-8037, `validate_initial_tx_gas` enforces `min_regular_gas <= tx_gas_limit_cap`
+    /// for non-deposits, while deposits with large calldata remain exempt.
+    #[test]
+    fn deposit_large_calldata_exempt_from_eip8037_gas_cap_validation() {
+        // Under Amsterdam (EIP-7976), calldata floor is 64 gas/byte:
+        // 270_000 non-zero bytes -> floor_gas = 21_000 + 270_000 * 64 = 17_301_000
+        // (> TX_GAS_LIMIT_CAP = 16_777_216, < gas_limit = 20_000_000).
+        let large_calldata = Bytes::from(std::vec![0xffu8; 270_000]);
+        let handler =
+            OpHandler::<_, EVMError<_, OpTransactionError>, EthFrame<EthInterpreter>>::new();
+
+        let deposit_ctx = Context::op().with_cfg(amsterdam_cfg()).with_tx(
+            OpTransaction::builder()
+                .base(
+                    TxEnv::builder()
+                        .kind(TxKind::Call(Address::repeat_byte(0x44)))
+                        .data(large_calldata.clone())
+                        .gas_limit(20_000_000),
+                )
+                .source_hash(B256::from([1u8; 32]))
+                .build_fill(),
+        );
+        let mut deposit_evm = deposit_ctx.build_op();
+        let deposit_gas = handler
+            .validate_initial_tx_gas(&mut deposit_evm)
+            .expect("deposit must be exempt from EIP-8037 tx_gas_limit_cap validation");
+        assert_eq!(deposit_gas.floor_gas(), 17_301_000);
+
+        let regular_ctx = Context::op().with_cfg(amsterdam_cfg()).with_tx(
+            OpTransaction::builder()
+                .base(
+                    TxEnv::builder()
+                        .kind(TxKind::Call(Address::repeat_byte(0x44)))
+                        .data(large_calldata)
+                        .gas_limit(20_000_000),
+                )
+                .enveloped_tx(Some(bytes!("FACADE")))
+                .build_fill(),
+        );
+        let mut regular_evm = regular_ctx.build_op();
+        assert_eq!(
+            handler.validate_initial_tx_gas(&mut regular_evm),
+            Err(EVMError::Transaction(OpTransactionError::Base(
+                InvalidTransaction::GasFloorMoreThanGasLimit {
+                    gas_floor: 17_301_000,
+                    gas_limit: TX_GAS_LIMIT_CAP,
+                },
+            ))),
         );
     }
 }
